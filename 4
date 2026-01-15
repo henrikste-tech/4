@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""
+THE BRIDGE - Complete Unified Prompt Marketplace
+"""
+
+from flask import (
+    Flask,
+    render_template_string,
+    request,
+    redirect,
+    url_for,
+    session,
+    flash,
+    jsonify,
+    get_flashed_messages,
+)
+from functools import wraps
+import uuid
+from datetime import datetime, timedelta
+import os
+
+# =============================================================================
+# STRIPE CONFIGURATION
+# =============================================================================
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "sk_test_YOUR_SECRET_KEY_HERE")
+STRIPE_PUBLISHABLE_KEY = os.environ.get("STRIPE_PUBLISHABLE_KEY", "pk_test_YOUR_PUBLISHABLE_KEY_HERE")
+
+# =============================================================================
+# APPLICATION SETUP
+# =============================================================================
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "the_bridge_secret_key_change_in_production")
+
+app.config.update(
+    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+)
+
+# =============================================================================
+# AI SKILLS CONFIGURATION
+# =============================================================================
+AI_SKILL_CATEGORIES = {
+    "machine_learning": {
+        "name": "Machine Learning",
+        "icon": "🤖",
+        "description": "Supervised & unsupervised learning, model training",
+        "topics": ["Classification", "Regression", "Clustering"],
+    },
+    "deep_learning": {
+        "name": "Deep Learning",
+        "icon": "🧠",
+        "description": "Neural networks, CNNs, RNNs, transformers",
+        "topics": ["Neural Networks", "CNNs", "RNNs/LSTMs"],
+    },
+    "nlp": {
+        "name": "Natural Language Processing",
+        "icon": "💬",
+        "description": "Text processing, language models, sentiment analysis",
+        "topics": ["Text Processing", "Language Models"],
+    },
+    "computer_vision": {
+        "name": "Computer Vision",
+        "icon": "👁️",
+        "description": "Image recognition, object detection",
+        "topics": ["Image Classification", "Object Detection"],
+    },
+    "data_science": {
+        "name": "Data Science",
+        "icon": "📊",
+        "description": "Data analysis, visualization, statistics",
+        "topics": ["Data Analysis", "Visualization"],
+    },
+    "prompt_engineering": {
+        "name": "Prompt Engineering",
+        "icon": "✨",
+        "description": "Crafting effective prompts for LLMs",
+        "topics": ["Few-Shot Learning", "Chain of Thought"],
+    },
+}
+
+SKILL_LEVELS = ["Beginner", "Intermediate", "Advanced", "Expert"]
+
+# =============================================================================
+# DATA STORAGE
+# =============================================================================
+users_db = {}
+prompts_db = {}
+ai_skills_prompts_db = {}
+bookmarks_db = {}
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if "user_id" not in session:
+            flash("Please login to access this page.", "warning")
+            return redirect(url_for("page_login_signup"))
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def get_user(user_id):
+    return users_db.get(user_id)
+
+
+def create_user(username, email, password):
+    user_id = str(uuid.uuid4())
+    users_db[user_id] = {
+        "id": user_id,
+        "username": username,
+        "email": email,
+        "password": password,
+        "created_at": datetime.now(),
+        "purchased_prompts": [],
+        "bookmarks": [],
+    }
+    return user_id
+
+
+def create_regular_prompt(user_id, title, description, content, category, price):
+    prompt_id = str(uuid.uuid4())
+    prompts_db[prompt_id] = {
+        "id": prompt_id,
+        "user_id": user_id,
+        "title": title,
+        "description": description,
+        "content": content,
+        "category": category,
+        "price": float(price),
+        "created_at": datetime.now(),
+        "prompt_type": "regular",
+    }
+    return prompt_id
+
+
+def create_ai_skills_prompt(user_id, title, description, content, ai_category, skill_level, specific_use_case,
+                            prerequisites, price):
+    prompt_id = str(uuid.uuid4())
+    ai_skills_prompts_db[prompt_id] = {
+        "id": prompt_id,
+        "user_id": user_id,
+        "title": title,
+        "description": description,
+        "content": content,
+        "ai_category": ai_category,
+        "skill_level": skill_level,
+        "specific_use_case": specific_use_case,
+        "prerequisites": prerequisites,
+        "price": float(price),
+        "created_at": datetime.now(),
+        "prompt_type": "ai_skills",
+    }
+    return prompt_id
+
+
+def paginate_prompts(prompts_list, page=1, per_page=12):
+    start = (page - 1) * per_page
+    end = start + per_page
+    return {
+        "prompts": prompts_list[start:end],
+        "page": page,
+        "per_page": per_page,
+        "total": len(prompts_list),
+        "has_more": end < len(prompts_list),
+    }
+
+
+# =============================================================================
+# HTML TEMPLATES
+# =============================================================================
+TEMPLATE_START = '''<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>The Bridge</title>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=IBM+Plex+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        :root { --black: #000000; --white: #FFFFFF; --gray-100: #F8F8F8; --gray-200: #E8E8E8; --gray-300: #D0D0D0; --gray-600: #505050; --font-mono: 'Space Mono', monospace; --font-sans: 'IBM Plex Sans', sans-serif; }
+        body { font-family: var(--font-sans); background: var(--white); color: var(--black); line-height: 1.6; min-height: 100vh; }
+        .navbar { background: var(--black); padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+        .navbar-brand { color: var(--white); font-family: var(--font-mono); font-size: 1.4rem; font-weight: 700; text-decoration: none; letter-spacing: 2px; text-transform: uppercase; }
+        .navbar-nav { display: flex; gap: 0.5rem; list-style: none; flex-wrap: wrap; }
+        .navbar-nav a { color: var(--white); text-decoration: none; padding: 0.6rem 1rem; font-size: 0.85rem; border: 2px solid transparent; transition: all 0.2s; }
+        .navbar-nav a:hover { border: 2px solid var(--white); }
+        .container { max-width: 1100px; margin: 0 auto; padding: 2rem; }
+        .flash { padding: 1rem; margin-bottom: 1rem; border: 2px solid var(--black); }
+        .flash-success { border-left: 6px solid #28a745; background: #d4edda; }
+        .flash-error { background: #f8d7da; border-left: 6px solid #dc3545; }
+        .flash-info { border-style: dashed; }
+        .card { background: var(--white); border: 2px solid var(--black); padding: 1.5rem; margin-bottom: 1.5rem; transition: all 0.2s; overflow: hidden; }
+        .card:hover { box-shadow: 6px 6px 0 var(--black); transform: translate(-3px, -3px); }
+        .card-static { box-shadow: none !important; transform: none !important; }
+        .card-title { font-family: var(--font-mono); font-size: 1rem; font-weight: 700; margin-bottom: 0.5rem; text-transform: uppercase; letter-spacing: 1px; word-wrap: break-word; overflow-wrap: break-word; }
+        .card-text { color: var(--gray-600); margin-bottom: 1rem; font-size: 0.95rem; word-wrap: break-word; overflow-wrap: break-word; word-break: break-word; }
+        .btn { display: inline-block; padding: 0.8rem 1.5rem; font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; text-decoration: none; cursor: pointer; border: 2px solid var(--black); transition: all 0.15s; background: transparent; }
+        .btn-primary { background: var(--black); color: var(--white); }
+        .btn-primary:hover { background: var(--white); color: var(--black); }
+        .btn-secondary { background: var(--white); color: var(--black); }
+        .btn-secondary:hover { background: var(--black); color: var(--white); }
+        .btn-block { display: block; width: 100%; text-align: center; }
+        .form-group { margin-bottom: 1.5rem; }
+        .form-label { display: block; margin-bottom: 0.5rem; font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; }
+        .form-input, .form-select, .form-textarea { width: 100%; padding: 0.9rem 1rem; font-family: var(--font-sans); font-size: 1rem; border: 2px solid var(--black); background: var(--white); }
+        .form-textarea { min-height: 120px; resize: vertical; word-wrap: break-word; overflow-wrap: break-word; white-space: pre-wrap; }
+        .form-input:focus, .form-textarea:focus { outline: none; box-shadow: 4px 4px 0 var(--black); }
+        .grid { display: grid; gap: 1.5rem; }
+        .grid-2 { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+        .grid-3 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+        .page-header { margin-bottom: 2rem; padding-bottom: 1.5rem; border-bottom: 3px solid var(--black); }
+        .page-title { font-family: var(--font-mono); font-size: 2rem; font-weight: 700; text-transform: uppercase; letter-spacing: 3px; margin-bottom: 0.5rem; }
+        .badge { display: inline-block; padding: 0.3rem 0.8rem; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; border: 1px solid var(--black); }
+        .badge-dark { background: var(--black); color: var(--white); }
+        .price { font-family: var(--font-mono); font-size: 1.5rem; font-weight: 700; }
+        .skill-badge { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.8rem; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; border: 2px solid var(--black); background: var(--white); margin-right: 0.5rem; margin-bottom: 0.5rem; }
+        .level-beginner { background: #d4edda; color: #155724; }
+        .level-intermediate { background: #d1ecf1; color: #0c5460; }
+        .level-advanced { background: #fff3cd; color: #856404; }
+        .level-expert { background: #f8d7da; color: #721c24; }
+        .tab-container { display: flex; border: 2px solid var(--black); margin-bottom: 2rem; }
+        .tab-btn { flex: 1; padding: 1rem; border: none; background: var(--white); cursor: pointer; font-family: var(--font-mono); font-weight: 700; text-transform: uppercase; border-right: 2px solid var(--black); transition: all 0.15s; }
+        .tab-btn:last-child { border-right: none; }
+        .tab-btn.active { background: var(--black); color: var(--white); }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        .stat-card { background: var(--black); color: var(--white); padding: 1.5rem; text-align: center; }
+        .stat-number { font-family: var(--font-mono); font-size: 2.5rem; font-weight: 700; line-height: 1; }
+        .stat-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; margin-top: 0.5rem; opacity: 0.8; }
+        .section-divider { border-top: 3px solid var(--black); margin: 3rem 0; position: relative; }
+        .section-divider-title { position: absolute; top: -15px; left: 50%; transform: translateX(-50%); background: var(--white); padding: 0 1rem; font-family: var(--font-mono); font-weight: 700; text-transform: uppercase; letter-spacing: 2px; }
+        .loading-spinner { display: none; text-align: center; padding: 2rem; font-family: var(--font-mono); }
+        .loading-spinner.active { display: block; }
+        .category-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 1rem; margin-bottom: 3rem; }
+        .category-card { border: 2px solid var(--black); padding: 1.5rem; text-align: center; text-decoration: none; color: var(--black); transition: all 0.2s; background: var(--white); display: flex; flex-direction: column; align-items: center; justify-content: center; }
+        .category-card:hover { background: var(--black); color: var(--white); transform: translateY(-5px); }
+        .cat-icon { font-size: 2rem; margin-bottom: 0.5rem; }
+    </style>
+</head>
+<body>
+    {% if session.user_id %}
+    <nav class="navbar">
+        <a href="{{ url_for('view_main_page') }}" class="navbar-brand">The Bridge</a>
+        <ul class="navbar-nav">
+            <li><a href="{{ url_for('view_main_page') }}">Main Page</a></li>
+            <li><a href="{{ url_for('fill_prompt_form') }}">Upload</a></li>
+            <li><a href="{{ url_for('ai_skills_dashboard') }}">AI Skills</a></li>
+            <li><a href="{{ url_for('user_logout') }}">Logout</a></li>
+        </ul>
+    </nav>
+    {% endif %}
+    <main class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="flash flash-{{ category }}">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+'''
+
+TEMPLATE_END = '''
+    </main>
+    <footer style="text-align: center; padding: 2rem; margin-top: 3rem; border-top: 3px solid black; font-family: 'Space Mono', monospace; font-size: 0.85rem;">
+        <p>THE BRIDGE - Complete Unified Marketplace</p>
+    </footer>
+</body>
+</html>'''
+
+
+# =============================================================================
+# ROUTES - LANDING & AUTHENTICATION
+# =============================================================================
+@app.route("/")
+def index():
+    if "user_id" in session:
+        return redirect(url_for("view_main_page"))
+    return redirect(url_for("page_login_signup"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def page_login_signup():
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "login":
+            email = request.form.get("email")
+            password = request.form.get("password")
+            user = next((u for u in users_db.values() if u["email"] == email and u["password"] == password), None)
+            if user:
+                session["user_id"] = user["id"]
+                flash("Login successful!", "success")
+                return redirect(url_for("view_main_page"))
+            else:
+                flash("Invalid credentials", "error")
+        elif action == "signup":
+            username = request.form.get("username")
+            email = request.form.get("email")
+            password = request.form.get("password")
+            if any(u["email"] == email for u in users_db.values()):
+                flash("Email already exists", "error")
+            else:
+                user_id = create_user(username, email, password)
+                session["user_id"] = user_id
+                flash("Account created successfully!", "success")
+                return redirect(url_for("view_main_page"))
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">The Bridge</h1>
+    <p>Unified Prompt Marketplace</p>
+</div>
+<div class="tab-container">
+    <button class="tab-btn active" onclick="switchTab('login')">Login</button>
+    <button class="tab-btn" onclick="switchTab('signup')">Sign Up</button>
+</div>
+<div id="login-tab" class="tab-content active">
+    <div class="card card-static">
+        <form method="POST">
+            <input type="hidden" name="action" value="login">
+            <div class="form-group"><label class="form-label">Email</label><input type="email" name="email" class="form-input" required></div>
+            <div class="form-group"><label class="form-label">Password</label><input type="password" name="password" class="form-input" required></div>
+            <button type="submit" class="btn btn-primary btn-block">Login</button>
+        </form>
+    </div>
+</div>
+<div id="signup-tab" class="tab-content">
+    <div class="card card-static">
+        <form method="POST">
+            <input type="hidden" name="action" value="signup">
+            <div class="form-group"><label class="form-label">Username</label><input type="text" name="username" class="form-input" required></div>
+            <div class="form-group"><label class="form-label">Email</label><input type="email" name="email" class="form-input" required></div>
+            <div class="form-group"><label class="form-label">Password</label><input type="password" name="password" class="form-input" required></div>
+            <button type="submit" class="btn btn-primary btn-block">Sign Up</button>
+        </form>
+    </div>
+</div>
+<script>
+    function switchTab(tab) {
+        document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active'));
+        event.target.classList.add('active');
+        document.getElementById(tab + '-tab').classList.add('active');
+    }
+</script>
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END)
+
+
+@app.route("/logout")
+def user_logout():
+    session.clear()
+    flash("Logged out successfully", "info")
+    return redirect(url_for("page_login_signup"))
+
+
+# =============================================================================
+# ROUTES - MAIN PAGE (MERGED DASHBOARD & BROWSE)
+# =============================================================================
+@app.route("/main")
+@login_required
+def view_main_page():
+    user = get_user(session["user_id"])
+    if not user:
+        session.clear()
+        return redirect(url_for("page_login_signup"))
+
+    # Gather User Data
+    user_prompts = [p for p in prompts_db.values() if p["user_id"] == user["id"]]
+    user_ai_prompts = [p for p in ai_skills_prompts_db.values() if p["user_id"] == user["id"]]
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">My Hub</h1>
+    <p>Welcome back, {{ user.username }}!</p>
+</div>
+<div class="grid grid-3">
+    <div class="stat-card">
+        <div class="stat-number">{{ user_prompts|length + user_ai_prompts|length }}</div>
+        <div class="stat-label">Uploaded</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-number">{{ user.purchased_prompts|length }}</div>
+        <div class="stat-label">Purchased</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-number">{{ user.bookmarks|length }}</div>
+        <div class="stat-label">Saved</div>
+    </div>
+</div>
+
+<div style="margin-top: 2rem;">
+    <h2 class="card-title">My Recent Uploads</h2>
+    {% if user_prompts or user_ai_prompts %}
+        <div class="grid grid-2">
+        {% for prompt in (user_prompts + user_ai_prompts)[:2] %}
+            <div class="card">
+                <div class="card-title">{{ prompt.title }}</div>
+                <p class="card-text">{{ prompt.description[:100] }}...</p>
+                <div class="price">${{ "%.2f"|format(prompt.price) }}</div>
+                <a href="{{ url_for('view_prompt_details', prompt_id=prompt.id) }}" class="btn btn-secondary" style="margin-top:0.5rem; font-size:0.75rem;">Manage</a>
+            </div>
+        {% endfor %}
+        </div>
+    {% else %}
+        <p style="color:var(--gray-600);">You haven't uploaded anything yet.</p>
+    {% endif %}
+</div>
+
+<div class="section-divider">
+    <span class="section-divider-title">Marketplace</span>
+</div>
+
+<div class="filter-section" style="background: var(--gray-100); border: 2px solid var(--black); padding: 1.5rem; margin-bottom: 2rem;">
+    <label class="form-label">Search Prompts</label>
+    <input type="text" id="search-input" class="form-input" placeholder="Type to search...">
+</div>
+<div class="tab-container">
+    <button class="tab-btn active" data-type="all">All Prompts</button>
+    <button class="tab-btn" data-type="regular">Regular</button>
+    <button class="tab-btn" data-type="ai_skills">AI Skills</button>
+</div>
+<div id="prompts-grid" class="grid grid-2"></div>
+<div class="loading-spinner" id="loading-spinner">Loading...</div>
+<div id="no-more" style="display:none; text-align:center; padding:2rem; font-family:var(--font-mono);">No more prompts found</div>
+
+<script>
+    const urlParams = new URLSearchParams(window.location.search);
+    let currentPage = 1;
+    let currentType = urlParams.get('type') || 'all';
+    let currentSearch = urlParams.get('search') || '';
+    let isLoading = false;
+    let hasMore = true;
+    let debounceTimer = null;
+
+    document.addEventListener('DOMContentLoaded', () => {
+        if (currentSearch) document.getElementById('search-input').value = currentSearch;
+        // Set active tab
+        document.querySelectorAll('.tab-btn').forEach(btn => {
+            btn.classList.remove('active');
+            if (btn.dataset.type === currentType) btn.classList.add('active');
+        });
+        // Initial fetch
+        fetchPrompts(1, true);
+    });
+
+    function renderPrompts(prompts, clear) {
+        const grid = document.getElementById('prompts-grid');
+        if (clear) grid.innerHTML = '';
+
+        prompts.forEach(p => {
+            const card = document.createElement('div');
+            card.className = 'card';
+
+            let badges = '';
+            if (p.prompt_type === 'ai_skills') {
+                badges = `<span class="badge badge-dark" style="margin-right:0.5rem">AI Skill</span>`;
+            } else {
+                badges = `<span class="badge badge-dark" style="margin-right:0.5rem">${p.category || 'Regular'}</span>`;
+            }
+
+            card.innerHTML = `
+                <div class="card-title">${p.title}</div>
+                <p class="card-text">${p.description}</p>
+                <div style="margin-bottom:1rem">${badges}</div>
+                <div class="price">$${p.price.toFixed(2)}</div>
+                <a href="/prompt/${p.id}" class="btn btn-primary" style="margin-top:1rem">View</a>
+            `;
+            grid.appendChild(card);
+        });
+    }
+
+    async function fetchPrompts(page, clear) {
+        if (isLoading || (!hasMore && page > 1)) return;
+        isLoading = true;
+        document.getElementById('loading-spinner').classList.add('active');
+        try {
+            const params = new URLSearchParams({ page, per_page: 12, type: currentType, search: currentSearch });
+            const res = await fetch('/api/prompts?' + params);
+            const data = await res.json();
+            renderPrompts(data.prompts, clear);
+            hasMore = data.has_more;
+            document.getElementById('no-more').style.display = hasMore ? 'none' : 'block';
+        } catch (e) { console.error(e); }
+        finally { isLoading = false; document.getElementById('loading-spinner').classList.remove('active'); }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', function() {
+            document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+            this.classList.add('active');
+            currentType = this.dataset.type;
+            currentPage = 1;
+            hasMore = true;
+            fetchPrompts(1, true);
+        });
+    });
+
+    document.getElementById('search-input').addEventListener('input', function(e) {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => { 
+            currentSearch = e.target.value; 
+            currentPage = 1; 
+            hasMore = true; 
+            fetchPrompts(1, true); 
+        }, 300);
+    });
+
+    window.addEventListener('scroll', () => {
+        if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 300 && hasMore && !isLoading) { 
+            currentPage++; 
+            fetchPrompts(currentPage, false); 
+        }
+    });
+</script>
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END, user=user, user_prompts=user_prompts,
+                                  user_ai_prompts=user_ai_prompts)
+
+
+@app.route("/api/prompts")
+@login_required
+def api_get_prompts():
+    page = int(request.args.get("page", 1))
+    per_page = int(request.args.get("per_page", 12))
+    prompt_type = request.args.get("type", "all")
+    search_query = request.args.get("search", "").lower()
+
+    all_prompts = []
+
+    # Fetch Regular Prompts
+    if prompt_type in ["all", "regular"]:
+        for p in prompts_db.values():
+            all_prompts.append({
+                "id": p["id"], "title": p["title"], "description": p["description"],
+                "category": p["category"], "price": p["price"], "prompt_type": "regular"
+            })
+
+    # Fetch AI Skills Prompts
+    if prompt_type in ["all", "ai_skills"]:
+        for p in ai_skills_prompts_db.values():
+            all_prompts.append({
+                "id": p["id"], "title": p["title"], "description": p["description"],
+                "category": p["ai_category"], "price": p["price"], "prompt_type": "ai_skills"
+            })
+
+    # Filter by search
+    if search_query:
+        all_prompts = [p for p in all_prompts if
+                       search_query in p["title"].lower() or search_query in p["description"].lower()]
+
+    all_prompts.reverse()
+    return jsonify(paginate_prompts(all_prompts, page, per_page))
+
+
+# =============================================================================
+# ROUTES - AI SKILLS DASHBOARD (Kept Separate for specific AI view)
+# =============================================================================
+@app.route("/ai-skills")
+@login_required
+def ai_skills_dashboard():
+    user = get_user(session["user_id"])
+    if not user:
+        session.clear()
+        return redirect(url_for("page_login_signup"))
+
+    all_ai_prompts = list(ai_skills_prompts_db.values())
+    all_ai_prompts.reverse()
+    featured_skills = all_ai_prompts[:4]
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">AI Skills</h1>
+    <p>Explore specialized AI prompts and models.</p>
+</div>
+<div class="section-header" style="border-bottom: 2px solid #E8E8E8; margin-bottom: 1.5rem; padding-bottom: 0.5rem;">
+    <h3 class="card-title">Explore Categories</h3>
+</div>
+<div class="category-grid">
+    {% for key, cat in categories.items() %}
+    <a href="{{ url_for('view_main_page') }}?type=ai_skills&search={{ cat.name }}" class="category-card">
+        <span class="cat-icon">{{ cat.icon }}</span>
+        <span class="cat-name" style="font-family: 'Space Mono'; font-weight:700; font-size:0.8rem; text-transform: uppercase;">{{ cat.name }}</span>
+    </a>
+    {% endfor %}
+</div>
+<div class="section-header" style="border-bottom: 2px solid #E8E8E8; margin-bottom: 1.5rem; padding-bottom: 0.5rem; display:flex; justify-content:space-between; align-items:center;">
+    <h3 class="card-title">Featured Skills</h3>
+    <div style="display:flex; gap:1rem; align-items:center;">
+        <a href="{{ url_for('upload_ai_skills_prompt') }}" class="btn btn-primary" style="font-size:0.75rem; padding:0.5rem 1rem;">Upload AI Skill</a>
+        <a href="{{ url_for('view_main_page') }}?type=ai_skills" style="font-family: 'Space Mono'; color: black;">View All</a>
+    </div>
+</div>
+{% if skills %}
+    <div class="grid grid-2">
+    {% for prompt in skills %}
+        <div class="card">
+            <div class="card-title">{{ prompt.title }}</div>
+            <p class="card-text">{{ prompt.description[:100] }}...</p>
+            <div style="margin-bottom: 1rem;">
+                <span class="skill-badge">
+                    {{ categories[prompt.ai_category].icon }} {{ categories[prompt.ai_category].name }}
+                </span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <div class="price">${{ "%.2f"|format(prompt.price) }}</div>
+                <a href="{{ url_for('view_prompt_details', prompt_id=prompt.id) }}" class="btn btn-primary">View</a>
+            </div>
+        </div>
+    {% endfor %}
+    </div>
+{% else %}
+    <div class="card card-static" style="text-align: center; padding: 3rem;">
+        <p>No AI Skills available yet. Be the first to upload one!</p>
+    </div>
+{% endif %}
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END, categories=AI_SKILL_CATEGORIES,
+                                  skills=featured_skills)
+
+
+# =============================================================================
+# ROUTES - PROMPT DETAILS
+# =============================================================================
+@app.route("/prompt/<prompt_id>")
+@login_required
+def view_prompt_details(prompt_id):
+    prompt = prompts_db.get(prompt_id) or ai_skills_prompts_db.get(prompt_id)
+    if not prompt:
+        flash("Prompt not found", "error")
+        return redirect(url_for("view_main_page"))
+
+    user = get_user(session["user_id"])
+    if not user:
+        session.clear()
+        return redirect(url_for("page_login_signup"))
+
+    is_purchased = prompt_id in user["purchased_prompts"]
+    is_owner = prompt["user_id"] == user["id"]
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">{{ prompt.title }}</h1>
+</div>
+<div class="card card-static">
+    <p class="card-text">{{ prompt.description }}</p>
+    <div class="price" style="margin: 1rem 0;">${{ "%.2f"|format(prompt.price) }}</div>
+    {% if is_owner or is_purchased %}
+        <div style="background: var(--gray-100); padding: 1rem; border: 2px solid var(--black); margin-top: 1rem; overflow: hidden;">
+            <h3 class="card-title">Prompt Content</h3>
+            <pre style="white-space: pre-wrap; word-wrap: break-word; overflow-wrap: break-word; word-break: break-word; font-family: var(--font-mono);">{{ prompt.content }}</pre>
+        </div>
+    {% else %}
+        <form method="POST" action="{{ url_for('purchase_prompt', prompt_id=prompt.id) }}">
+            <button type="submit" class="btn btn-primary">Purchase for ${{ "%.2f"|format(prompt.price) }}</button>
+        </form>
+    {% endif %}
+</div>
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END, prompt=prompt, is_purchased=is_purchased,
+                                  is_owner=is_owner)
+
+
+# =============================================================================
+# ROUTES - UPLOAD
+# =============================================================================
+@app.route("/upload", methods=["GET", "POST"])
+@login_required
+def fill_prompt_form():
+    if request.method == "POST":
+        create_regular_prompt(session["user_id"], request.form.get("title"), request.form.get("description"),
+                              request.form.get("content"), request.form.get("category"),
+                              float(request.form.get("price", 0)))
+        flash("Prompt uploaded!", "success")
+        return redirect(url_for("view_main_page"))
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">Upload Prompt</h1>
+</div>
+<div class="card card-static">
+    <form method="POST">
+        <div class="form-group"><label class="form-label">Title</label><input type="text" name="title" class="form-input" required></div>
+        <div class="form-group"><label class="form-label">Description</label><textarea name="description" class="form-textarea" rows="4" required></textarea></div>
+        <div class="form-group"><label class="form-label">Content</label><textarea name="content" class="form-textarea" rows="6" required></textarea></div>
+        <div class="form-group"><label class="form-label">Category</label><select name="category" class="form-select" required><option value="Writing">Writing</option><option value="Marketing">Marketing</option><option value="Coding">Coding</option><option value="Design">Design</option><option value="Business">Business</option><option value="Other">Other</option></select></div>
+        <div class="form-group"><label class="form-label">Price ($)</label><input type="number" name="price" class="form-input" step="0.01" min="0" value="9.99" required></div>
+        <button type="submit" class="btn btn-primary btn-block">Upload</button>
+    </form>
+</div>
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END)
+
+
+@app.route("/upload-ai-skills", methods=["GET", "POST"])
+@login_required
+def upload_ai_skills_prompt():
+    if request.method == "POST":
+        create_ai_skills_prompt(session["user_id"], request.form.get("title"), request.form.get("description"),
+                                request.form.get("content"), request.form.get("ai_category"),
+                                request.form.get("skill_level"), request.form.get("specific_use_case", ""),
+                                request.form.get("prerequisites", ""), float(request.form.get("price", 0)))
+        flash("AI Skills prompt uploaded!", "success")
+        return redirect(url_for("view_main_page"))
+
+    content = '''
+<div class="page-header">
+    <h1 class="page-title">Upload AI Skills Prompt</h1>
+</div>
+<div class="card card-static">
+    <form method="POST">
+        <div class="form-group"><label class="form-label">Title</label><input type="text" name="title" class="form-input" required></div>
+        <div class="form-group"><label class="form-label">Description</label><textarea name="description" class="form-textarea" rows="4" required></textarea></div>
+        <div class="form-group"><label class="form-label">Content</label><textarea name="content" class="form-textarea" rows="6" required></textarea></div>
+        <div class="form-group"><label class="form-label">AI Category</label><select name="ai_category" class="form-select" required>{% for key, cat in AI_SKILL_CATEGORIES.items() %}<option value="{{ key }}">{{ cat.icon }} {{ cat.name }}</option>{% endfor %}</select></div>
+        <div class="form-group"><label class="form-label">Skill Level</label><select name="skill_level" class="form-select" required>{% for level in SKILL_LEVELS %}<option value="{{ level }}">{{ level }}</option>{% endfor %}</select></div>
+        <div class="form-group"><label class="form-label">Use Case (optional)</label><input type="text" name="specific_use_case" class="form-input"></div>
+        <div class="form-group"><label class="form-label">Prerequisites (optional)</label><input type="text" name="prerequisites" class="form-input"></div>
+        <div class="form-group"><label class="form-label">Price ($)</label><input type="number" name="price" class="form-input" step="0.01" min="0" value="14.99" required></div>
+        <button type="submit" class="btn btn-primary btn-block">Upload</button>
+    </form>
+</div>
+'''
+    return render_template_string(TEMPLATE_START + content + TEMPLATE_END, AI_SKILL_CATEGORIES=AI_SKILL_CATEGORIES,
+                                  SKILL_LEVELS=SKILL_LEVELS)
+
+
+# =============================================================================
+# ROUTES - PURCHASE
+# =============================================================================
+@app.route("/purchase/<prompt_id>", methods=["POST"])
+@login_required
+def purchase_prompt(prompt_id):
+    prompt = prompts_db.get(prompt_id) or ai_skills_prompts_db.get(prompt_id)
+    if not prompt:
+        flash("Prompt not found", "error")
+        return redirect(url_for("view_main_page"))
+
+    user = get_user(session["user_id"])
+    if not user:
+        session.clear()
+        return redirect(url_for("page_login_signup"))
+
+    if prompt_id in user["purchased_prompts"]:
+        flash("Already owned", "info")
+        return redirect(url_for("view_prompt_details", prompt_id=prompt_id))
+
+    user["purchased_prompts"].append(prompt_id)
+    flash(f"Purchased '{prompt['title']}' for ${prompt['price']:.2f}!", "success")
+    return redirect(url_for("view_prompt_details", prompt_id=prompt_id))
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+if __name__ == "__main__":
+    print("\n" + "=" * 50)
+    print("THE BRIDGE - Starting...")
+    print("=" * 50)
+    print("1. Open http://localhost:5000")
+    print("2. Login to see the unified Main Page")
+    print("=" * 50 + "\n")
+    app.run(debug=True, host="0.0.0.0", port=5000)
